@@ -260,12 +260,13 @@ async def fetch_api_records(mode: str, state: str, identifier: str) -> tuple[int
     param_name = "aadhar" if mode == "aadhar" else "ration"
     cleaned_id = re.sub(r"\s+", "", identifier)
     url = f"{API_BASE_URL}?state={quote(state)}&{param_name}={quote(cleaned_id)}"
-    timeout = aiohttp.ClientTimeout(total=90)
+    timeout = aiohttp.ClientTimeout(total=120, connect=20, sock_read=100)
+    connector = aiohttp.TCPConnector(ssl=False, limit=10)
     headers = {
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
         "Accept": "application/json, text/plain, */*",
     }
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
         async with session.get(url) as resp:
             status = resp.status
             text = await resp.text()
@@ -555,7 +556,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         status, data = await fetch_api_records(mode, state_name, identifier)
     except Exception as exc:
-        await status_msg.edit_text(f"Request failed: {html.escape(str(exc))}")
+        add_user_credits(user_id, 1)
+        await status_msg.edit_text(f"API timeout or connection error: {html.escape(str(exc))}\nYour credit was refunded.")
         return
 
     records = normalize_records(data)
@@ -573,11 +575,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await status_msg.edit_text(f"Found {total} record(s). Downloading photos and sending JSON responses...")
 
     timeout = aiohttp.ClientTimeout(total=60)
+    connector = aiohttp.TCPConnector(ssl=False)
     headers = {
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
         for idx, record in enumerate(records, start=1):
             photo_url = build_photo_url(record.get("photo"))
             img_bytes = await download_photo_bytes(session, photo_url) if photo_url else None
@@ -630,6 +633,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                f"Bot error: {html.escape(str(context.error))}"
+            )
+        except Exception:
+            pass
+
+
 async def run_server() -> None:
     init_db()
     application = Application.builder().token(BOT_TOKEN).build()
@@ -641,6 +654,7 @@ async def run_server() -> None:
     application.add_handler(CallbackQueryHandler(cb_mode, pattern="^mode:"))
     application.add_handler(CallbackQueryHandler(cb_state, pattern="^state:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    application.add_error_handler(error_handler)
 
     await application.initialize()
     await application.start()
