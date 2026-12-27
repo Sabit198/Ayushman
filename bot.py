@@ -2,6 +2,7 @@ import asyncio
 import html
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -138,6 +139,10 @@ def ensure_user(user_id: int, referrer_id: int | None = None) -> sqlite3.Row:
     return row
 
 
+def get_user_stats(user_id: int) -> sqlite3.Row:
+    return ensure_user(user_id)
+
+
 def get_remaining_searches(user_id: int) -> int:
     row = ensure_user(user_id)
     free_left = max(0, DAILY_FREE_SEARCHES - int(row["daily_used"]))
@@ -192,8 +197,8 @@ async def check_channel_membership(bot: Bot, user_id: int) -> bool:
 def verify_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(text=CHANNEL_TITLE, url=CHANNEL_INVITE_URL)],
-            [InlineKeyboardButton(text="Verify", callback_data="verify_join")],
+            [InlineKeyboardButton(text=f"Join {CHANNEL_TITLE}", url=CHANNEL_INVITE_URL)],
+            [InlineKeyboardButton(text="Verify Membership", callback_data="verify_join")],
         ]
     )
 
@@ -201,8 +206,9 @@ def verify_keyboard() -> InlineKeyboardMarkup:
 def mode_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(text="AADHAR to photo", callback_data="mode:aadhar")],
-            [InlineKeyboardButton(text="ration to photo", callback_data="mode:ration")],
+            [InlineKeyboardButton(text="Aadhaar to Photo", callback_data="mode:aadhar")],
+            [InlineKeyboardButton(text="Ration Card to Photo", callback_data="mode:ration")],
+            [InlineKeyboardButton(text="My Account & Credits", callback_data="account:info")],
         ]
     )
 
@@ -217,6 +223,7 @@ def states_keyboard(mode: str) -> InlineKeyboardMarkup:
             s2 = STATES[i + 1]
             row.append(InlineKeyboardButton(text=f"[ {s2} ]", callback_data=f"state:{mode}:{i + 1}"))
         rows.append(row)
+    rows.append([InlineKeyboardButton(text="Back to Modes", callback_data="back:modes")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -224,6 +231,8 @@ def build_photo_url(photo_path: str | None) -> str | None:
     if not photo_path or not isinstance(photo_path, str):
         return None
     cleaned = photo_path.strip()
+    if not cleaned:
+        return None
     if cleaned.startswith("http://") or cleaned.startswith("https://"):
         return cleaned
     if not cleaned.startswith("/"):
@@ -231,18 +240,36 @@ def build_photo_url(photo_path: str | None) -> str | None:
     return PHOTO_ORIGIN.rstrip("/") + cleaned
 
 
+def extract_json_payload(text: str) -> object:
+    stripped = text.strip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"(\[.*\]|\{.*\})", stripped, re.DOTALL)
+    if match:
+        candidate = match.group(1)
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+    return {"status": "error", "error": stripped}
+
+
 async def fetch_api_records(mode: str, state: str, identifier: str) -> tuple[int, object]:
     param_name = "aadhar" if mode == "aadhar" else "ration"
-    url = f"{API_BASE_URL}?state={quote(state)}&{param_name}={quote(identifier)}"
+    cleaned_id = re.sub(r"\s+", "", identifier)
+    url = f"{API_BASE_URL}?state={quote(state)}&{param_name}={quote(cleaned_id)}"
     timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json, text/plain, */*",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url) as resp:
             status = resp.status
             text = await resp.text()
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError:
-                data = {"status": "error", "error": text}
+            data = extract_json_payload(text)
             return status, data
 
 
@@ -250,19 +277,93 @@ def normalize_records(data: object) -> list[dict]:
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
     if isinstance(data, dict):
-        if isinstance(data.get("beneficiaryCards"), list):
-            return [item for item in data["beneficiaryCards"] if isinstance(item, dict)]
-        if "beneficiaryName" in data or "photo" in data:
+        for key in ("beneficiaryCards", "records", "data", "results"):
+            if isinstance(data.get(key), list):
+                return [item for item in data[key] if isinstance(item, dict)]
+        if any(k in data for k in ("beneficiaryName", "photo", "pmjaycardNumber", "abhaID", "rationCardNumber")):
             return [data]
     return []
+
+
+def clean_address(address: object) -> str:
+    if not address:
+        return "N/A"
+    text = str(address)
+    text = re.sub(r"\bnull\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r",\s*,+", ", ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" ,")
+    return text or "N/A"
+
+
+def welcome_message_text(user_id: int, first_name: str) -> str:
+    stats = get_user_stats(user_id)
+    remaining = get_remaining_searches(user_id)
+    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
+    safe_name = html.escape(first_name or "User")
+    return (
+        f"Welcome to <b>{html.escape(BOT_USERNAME)}</b>, {safe_name}!\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Here you can search beneficiary records with photo downloads using:\n"
+        f"• <b>Aadhaar to Photo</b> (lookup by Aadhaar number)\n"
+        f"• <b>Ration Card to Photo</b> (lookup by Ration card number — returns every member as a separate photo + JSON message)\n\n"
+        f"<b>Your Account Status:</b>\n"
+        f"• User ID: <code>{user_id}</code>\n"
+        f"• Remaining Searches: <b>{remaining}</b>\n"
+        f"• Daily Free Used: <b>{int(stats['daily_used'])}/{DAILY_FREE_SEARCHES}</b>\n"
+        f"• Extra Credits: <b>{int(stats['extra_credits'])}</b>\n"
+        f"• Referrals Completed: <b>{int(stats['referral_count'])}</b>\n\n"
+        f"<b>Earn More Credits:</b>\n"
+        f"Share your referral link to get <b>+{REFER_REWARD_SEARCHES} bonus searches</b> per friend:\n"
+        f"<code>{html.escape(ref_link)}</code>\n"
+        f"For paid credits DM: 𝚸𝚶𝚱𝚨 @HYDRAxPOKA\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Choose an option below to begin:"
+    )
+
+
+def format_record_message(record: dict, index: int, total: int, mode: str, state: str, photo_downloaded: bool) -> tuple[str, str]:
+    cleaned_record = dict(record)
+    cleaned_record["address"] = clean_address(record.get("address"))
+    json_pretty = json.dumps(cleaned_record, indent=2, ensure_ascii=False)
+    escaped_json = html.escape(json_pretty)
+
+    name = html.escape(str(record.get("beneficiaryName") or "N/A"))
+    ration = html.escape(str(record.get("rationCardNumber") or "N/A"))
+    abha = html.escape(str(record.get("abhaID") or "N/A"))
+    pmjay = html.escape(str(record.get("pmjaycardNumber") or "N/A"))
+    status_card = html.escape(str(record.get("isPMJAYCardHolder") or "N/A"))
+    eligibility = html.escape(str(record.get("isPMJAYEligibleBenefeciary") or "N/A"))
+    mode_label = "Aadhaar to Photo" if mode == "aadhar" else "Ration Card to Photo"
+    photo_state = "Attached & Verified" if photo_downloaded else "Unavailable"
+
+    header = (
+        f"<b>Record {index} of {total}</b> | <b>{mode_label}</b> | <b>{html.escape(state)}</b>\n"
+        f"<b>Beneficiary:</b> {name} | <b>Status:</b> {eligibility} / {status_card}\n"
+        f"<b>Ration:</b> <code>{ration}</code> | <b>ABHA:</b> <code>{abha}</code> | <b>PMJAY:</b> <code>{pmjay}</code>\n"
+        f"<b>Photo:</b> {photo_state}\n"
+        f"<pre><code>{escaped_json}</code></pre>"
+    )
+
+    short_caption = (
+        f"<b>Record {index}/{total}</b> — {name}\n"
+        f"State: {html.escape(state)} | Scheme: {html.escape(str(record.get('scheme') or 'PMJAY'))}\n"
+        f"Ration: <code>{ration}</code> | PMJAY: <code>{pmjay}</code>\n"
+        f"Photo: {photo_state} (JSON response below)"
+    )
+
+    return short_caption, header
 
 
 def expire_message_text(user_id: int) -> str:
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
     return (
-        "Daily free searches expired. Wait for tomorrow to get 2 free search or buy credit.\n"
-        "For buy credit DM 𝚸𝚶𝚱𝚨 @HYDRAxPOKA\n"
-        f"Refer link: {ref_link}"
+        "<b>Daily Free Searches Expired</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"You have used all available searches. Come back tomorrow for <b>{DAILY_FREE_SEARCHES} free searches</b>, "
+        f"invite friends for <b>+{REFER_REWARD_SEARCHES} credits each</b>, or buy extra credits.\n\n"
+        f"• Credit Support: 𝚸𝚶𝚱𝚨 @HYDRAxPOKA\n"
+        f"• Referral Link: <code>{html.escape(ref_link)}</code>"
     )
 
 
@@ -283,15 +384,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     joined = await check_channel_membership(context.bot, user_id)
     if not joined:
         await update.message.reply_text(
-            f"Join {CHANNEL_TITLE} first, then press Verify.",
+            f"Welcome to <b>{html.escape(BOT_USERNAME)}</b>!\n"
+            f"To use Aadhaar to Photo and Ration Card to Photo lookups, please join <b>{html.escape(CHANNEL_TITLE)}</b> first and tap <b>Verify Membership</b>.",
+            parse_mode=ParseMode.HTML,
             reply_markup=verify_keyboard(),
         )
         return
 
-    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
-    remaining = get_remaining_searches(user_id)
     await update.message.reply_text(
-        f"Verified. Remaining searches: {remaining}\nRefer link: {ref_link}",
+        welcome_message_text(user_id, update.effective_user.first_name or "User"),
+        parse_mode=ParseMode.HTML,
         reply_markup=mode_keyboard(),
     )
 
@@ -302,16 +404,18 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != ADMIN_ID:
         return
     if len(context.args) < 2:
-        await update.message.reply_text("Usage: /add <id> <quantity>")
+        await update.message.reply_text("Usage: /add <user_id> <quantity>")
         return
     try:
         target_id = int(context.args[0])
         quantity = int(context.args[1])
     except ValueError:
-        await update.message.reply_text("Invalid id or quantity.")
+        await update.message.reply_text("Invalid user_id or quantity.")
         return
     total_extra = add_user_credits(target_id, quantity)
-    await update.message.reply_text(f"Added {quantity} searches to {target_id}. Extra credits: {total_extra}")
+    await update.message.reply_text(
+        f"Added {quantity} search credits to user {target_id}. Total extra credits: {total_extra}"
+    )
 
 
 async def cb_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -322,13 +426,38 @@ async def cb_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ensure_user(user_id)
     joined = await check_channel_membership(context.bot, user_id)
     if not joined:
-        await query.answer("Join the channel first.", show_alert=True)
+        await query.answer("Please join the required channel first.", show_alert=True)
         return
-    await query.answer("Verified.")
-    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
-    remaining = get_remaining_searches(user_id)
+    await query.answer("Membership verified.")
     await query.edit_message_text(
-        f"Verified. Remaining searches: {remaining}\nRefer link: {ref_link}",
+        welcome_message_text(user_id, query.from_user.first_name or "User"),
+        parse_mode=ParseMode.HTML,
+        reply_markup=mode_keyboard(),
+    )
+
+
+async def cb_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    user_id = query.from_user.id
+    await query.answer()
+    await query.edit_message_text(
+        welcome_message_text(user_id, query.from_user.first_name or "User"),
+        parse_mode=ParseMode.HTML,
+        reply_markup=mode_keyboard(),
+    )
+
+
+async def cb_back_modes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    context.user_data["awaiting_id"] = False
+    await query.answer()
+    await query.edit_message_text(
+        welcome_message_text(query.from_user.id, query.from_user.first_name or "User"),
+        parse_mode=ParseMode.HTML,
         reply_markup=mode_keyboard(),
     )
 
@@ -340,17 +469,25 @@ async def cb_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = query.from_user.id
     joined = await check_channel_membership(context.bot, user_id)
     if not joined:
-        await query.answer("Join the channel first.", show_alert=True)
+        await query.answer("Please join the required channel first.", show_alert=True)
         await query.edit_message_text(
-            f"Join {CHANNEL_TITLE} first, then press Verify.",
+            f"Please join <b>{html.escape(CHANNEL_TITLE)}</b> first, then tap <b>Verify Membership</b>.",
+            parse_mode=ParseMode.HTML,
             reply_markup=verify_keyboard(),
         )
         return
     mode = query.data.split(":", 1)[1]
     context.user_data["mode"] = mode
     await query.answer()
+    if mode == "aadhar":
+        desc = "Search a single beneficiary record by Aadhaar number and receive the downloaded photo with full JSON response."
+        title = "Aadhaar to Photo"
+    else:
+        desc = "Search all family members linked to a Ration Card number and receive each member's photo + JSON response in separate messages."
+        title = "Ration Card to Photo"
     await query.edit_message_text(
-        f"Selected: {mode.upper()}. Choose state:",
+        f"<b>Mode Selected: {title}</b>\n{desc}\n\nSelect the target state below:",
+        parse_mode=ParseMode.HTML,
         reply_markup=states_keyboard(mode),
     )
 
@@ -362,9 +499,10 @@ async def cb_state(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = query.from_user.id
     joined = await check_channel_membership(context.bot, user_id)
     if not joined:
-        await query.answer("Join the channel first.", show_alert=True)
+        await query.answer("Please join the required channel first.", show_alert=True)
         await query.edit_message_text(
-            f"Join {CHANNEL_TITLE} first, then press Verify.",
+            f"Please join <b>{html.escape(CHANNEL_TITLE)}</b> first, then tap <b>Verify Membership</b>.",
+            parse_mode=ParseMode.HTML,
             reply_markup=verify_keyboard(),
         )
         return
@@ -378,8 +516,27 @@ async def cb_state(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["state"] = state_name
     context.user_data["awaiting_id"] = True
     await query.answer()
-    label = "Aadhar number" if mode == "aadhar" else "Ration card number"
-    await query.edit_message_text(f"State: {state_name}\nEnter {label}:")
+    mode_label = "Aadhaar to Photo" if mode == "aadhar" else "Ration Card to Photo"
+    input_label = "12-digit Aadhaar number" if mode == "aadhar" else "Ration card number"
+    await query.edit_message_text(
+        f"<b>Lookup Ready</b>\n"
+        f"• Mode: <b>{mode_label}</b>\n"
+        f"• State: <b>{html.escape(state_name)}</b>\n\n"
+        f"Send the <b>{input_label}</b> now to fetch records, download photos, and return formatted JSON messages.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def download_photo_bytes(session: aiohttp.ClientSession, photo_url: str) -> bytes | None:
+    try:
+        async with session.get(photo_url) as resp:
+            if resp.status == 200:
+                data = await resp.read()
+                if data:
+                    return data
+    except Exception:
+        return None
+    return None
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -392,13 +549,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     joined = await check_channel_membership(context.bot, user_id)
     if not joined:
         await update.message.reply_text(
-            f"Join {CHANNEL_TITLE} first, then press Verify.",
+            f"Please join <b>{html.escape(CHANNEL_TITLE)}</b> first, then tap <b>Verify Membership</b>.",
+            parse_mode=ParseMode.HTML,
             reply_markup=verify_keyboard(),
         )
         return
 
     if get_remaining_searches(user_id) <= 0:
-        await update.message.reply_text(expire_message_text(user_id))
+        await update.message.reply_text(expire_message_text(user_id), parse_mode=ParseMode.HTML)
         return
 
     mode = context.user_data.get("mode", "aadhar")
@@ -407,62 +565,94 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     context.user_data["awaiting_id"] = False
 
     if not consume_search(user_id):
-        await update.message.reply_text(expire_message_text(user_id))
+        await update.message.reply_text(expire_message_text(user_id), parse_mode=ParseMode.HTML)
         return
+
+    mode_label = "Aadhaar to Photo" if mode == "aadhar" else "Ration Card to Photo"
+    status_msg = await update.message.reply_text(
+        f"<b>Processing {mode_label} Lookup...</b>\n"
+        f"• State: <b>{html.escape(state_name)}</b>\n"
+        f"• Query: <code>{html.escape(identifier)}</code>\n"
+        f"• Downloading beneficiary photos and preparing JSON messages...",
+        parse_mode=ParseMode.HTML,
+    )
 
     status, data = await fetch_api_records(mode, state_name, identifier)
     records = normalize_records(data)
 
     if status != 200 or not records:
         payload = json.dumps(data, indent=2, ensure_ascii=False)
-        escaped = html.escape(payload)
-        await update.message.reply_text(
-            f"<pre><code>{escaped}</code></pre>",
+        escaped = html.escape(payload[:3700])
+        await status_msg.edit_text(
+            f"<b>Lookup Failed or No Records Found (HTTP {status})</b>\n<pre><code>{escaped}</code></pre>",
             parse_mode=ParseMode.HTML,
         )
         return
 
+    total = len(records)
+    await status_msg.edit_text(
+        f"<b>Records Found: {total}</b>\n"
+        f"Sending {total} separate message(s) — each with its downloaded photo and JSON response.",
+        parse_mode=ParseMode.HTML,
+    )
+
     timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        for record in records:
-            payload = json.dumps(record, indent=2, ensure_ascii=False)
-            escaped = html.escape(payload)
-            caption = f"<pre><code>{escaped}</code></pre>"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for idx, record in enumerate(records, start=1):
             photo_url = build_photo_url(record.get("photo"))
-            sent_photo = False
+            img_bytes = await download_photo_bytes(session, photo_url) if photo_url else None
+            photo_downloaded = False
 
-            if photo_url:
+            if img_bytes:
+                ext = str(record.get("photoFormat") or "jpg").strip().lower()
+                if ext not in ("jpg", "jpeg", "png", "webp"):
+                    ext = "jpg"
+                tmp_path = None
                 try:
-                    async with session.get(photo_url) as p_resp:
-                        if p_resp.status == 200:
-                            img_bytes = await p_resp.read()
-                            if img_bytes:
-                                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-                                    tmp.write(img_bytes)
-                                    tmp_path = tmp.name
-                                try:
-                                    with open(tmp_path, "rb") as fh:
-                                        if len(caption) <= 1024:
-                                            await update.message.reply_photo(
-                                                photo=fh,
-                                                caption=caption,
-                                                parse_mode=ParseMode.HTML,
-                                            )
-                                        else:
-                                            await update.message.reply_photo(photo=fh)
-                                            await update.message.reply_text(
-                                                caption,
-                                                parse_mode=ParseMode.HTML,
-                                            )
-                                    sent_photo = True
-                                finally:
-                                    if os.path.exists(tmp_path):
-                                        os.remove(tmp_path)
+                    with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as tmp:
+                        tmp.write(img_bytes)
+                        tmp_path = tmp.name
+                    short_caption, full_json_msg = format_record_message(record, idx, total, mode, state_name, True)
+                    with open(tmp_path, "rb") as fh:
+                        await update.message.reply_photo(
+                            photo=fh,
+                            caption=short_caption,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    await update.message.reply_text(
+                        full_json_msg,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    photo_downloaded = True
                 except Exception:
-                    sent_photo = False
+                    photo_downloaded = False
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.remove(tmp_path)
 
-            if not sent_photo:
-                await update.message.reply_text(caption, parse_mode=ParseMode.HTML)
+            if not photo_downloaded:
+                _, full_json_msg = format_record_message(record, idx, total, mode, state_name, False)
+                await update.message.reply_text(
+                    full_json_msg,
+                    parse_mode=ParseMode.HTML,
+                )
+
+            await asyncio.sleep(0.25)
+
+    remaining = get_remaining_searches(user_id)
+    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
+    await update.message.reply_text(
+        f"<b>Lookup Complete</b>\n"
+        f"• Delivered: <b>{total}</b> individual record message(s)\n"
+        f"• Remaining Searches: <b>{remaining}</b>\n"
+        f"• Share Referral (+{REFER_REWARD_SEARCHES} credits): <code>{html.escape(ref_link)}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=mode_keyboard(),
+    )
 
 
 async def run_server() -> None:
@@ -471,6 +661,8 @@ async def run_server() -> None:
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("add", cmd_add))
     application.add_handler(CallbackQueryHandler(cb_verify, pattern="^verify_join$"))
+    application.add_handler(CallbackQueryHandler(cb_account, pattern="^account:info$"))
+    application.add_handler(CallbackQueryHandler(cb_back_modes, pattern="^back:modes$"))
     application.add_handler(CallbackQueryHandler(cb_mode, pattern="^mode:"))
     application.add_handler(CallbackQueryHandler(cb_state, pattern="^state:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
